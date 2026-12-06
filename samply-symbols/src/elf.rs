@@ -144,7 +144,7 @@ fn build_elf_symbol_map_for_debuglink_match<FT: FileTypes>(
 ) -> Result<SymbolMap<FT>, Error> {
     let owner = ElfSymbolMapDataAndObjects::new(candidate, None, dwp, file_kind, Some(debug_id))?;
     let symbol_map = ObjectSymbolMap::new(owner)?;
-    Ok(SymbolMap::new_plain(
+    Ok(SymbolMap::new_with_external_file_support(
         original_file_location,
         Box::new(symbol_map),
     ))

@@ -18,8 +18,16 @@ fn drive_symbol_map_load(sm: &mut LoadSymbolMap<TestFileTypes>) {
                 let result = load_file(location);
                 sm.provide(result);
             }
-            SymbolMapLoadStep::NeedDebugLinkCandidates { .. } => {
-                sm.provide_candidates(Vec::new());
+            SymbolMapLoadStep::NeedDebugLinkCandidates {
+                original_location,
+                debug_link_name,
+            } => {
+                let candidates = original_location
+                    .0
+                    .parent()
+                    .map(|parent| vec![FileLocationType(parent.join(debug_link_name))])
+                    .unwrap_or_default();
+                sm.provide_candidates(candidates);
             }
             SymbolMapLoadStep::NeedSupplementaryCandidates { .. } => {
                 sm.provide_candidates(Vec::new());
@@ -131,7 +139,7 @@ struct TestFileTypes;
 
 fn load_file(location: FileLocationType) -> FileLoadResult<FileContentsType> {
     let path = location.0;
-    eprintln!("Opening file {:?}", &path);
+    eprintln!("Opening file {:?}", path);
     let file = File::open(&path)?;
     let mmap = unsafe { memmap2::MmapOptions::new().map(&file)? };
     Ok(mmap_to_file_contents(mmap))
@@ -432,6 +440,17 @@ fn linux_nonzero_base_address() {
             .lookup_sync(LookupAddress::Svma(0x2018a0))
             .unwrap(),
     );
+}
+
+#[test]
+fn debuglink_symbol_maps_support_external_files() {
+    let symbol_map = load_symbol_map_from_location(
+        FileLocationType(fixtures_dir().join("other/simple-example/out/regular-debuglink/main")),
+        None,
+    )
+    .unwrap();
+
+    assert!(symbol_map.external_lookup_inner().is_some());
 }
 
 #[test]

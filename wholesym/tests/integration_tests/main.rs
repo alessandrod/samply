@@ -176,9 +176,10 @@ async fn dwz_symbolication() {
 }
 
 mod simple_example {
-    use std::pin::Pin;
+    use std::{pin::Pin, sync::Barrier, thread};
 
     use futures::Future;
+    use tokio::runtime::Handle;
 
     use super::*;
 
@@ -314,7 +315,7 @@ mod simple_example {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_test_with_dwo() {
         let dwo_obj_dir = fixtures_dir().join("other/simple-example/out/with-dwo");
         run_single_test(
@@ -330,7 +331,26 @@ mod simple_example {
                 ),
             ],
             DebugId::from_breakpad("64EC1ADF3B4779940896B95FEDD58FB20").unwrap(),
-            |sm| Box::pin(linux_simple_example_test_fn(sm)),
+            |sm| {
+                Box::pin(async move {
+                    linux_simple_example_test_fn(sm).await;
+
+                    let runtime = Handle::current();
+                    let barrier = Barrier::new(4);
+                    thread::scope(|scope| {
+                        for _ in 0..4 {
+                            let runtime = runtime.clone();
+                            let barrier = &barrier;
+                            scope.spawn(move || {
+                                barrier.wait();
+                                for _ in 0..32 {
+                                    runtime.block_on(linux_simple_example_test_fn(sm));
+                                }
+                            });
+                        }
+                    });
+                })
+            },
         )
         .await;
     }

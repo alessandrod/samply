@@ -12,7 +12,7 @@ use symsrv::{SymsrvDownloader, SymsrvObserver};
 use uuid::Uuid;
 
 use crate::breakpad::BreakpadSymbolDownloader;
-use crate::config::SymbolManagerConfig;
+use crate::config::{LocalFileRedirect, SymbolManagerConfig};
 use crate::debuginfod::DebuginfodDownloader;
 use crate::downloader::{Downloader, DownloaderObserver};
 use crate::vdso::get_vdso_data;
@@ -67,7 +67,7 @@ pub enum CandidatePathInfo {
 
 #[derive(Debug, Clone)]
 pub enum WholesymFileLocation {
-    LocalFile(PathBuf),
+    LocalFile(LocalFileLocation),
     LocalSymsrvFile(String, String),
     LocalBreakpadFile(String),
     SymsrvFile(String, String),
@@ -81,14 +81,56 @@ pub enum WholesymFileLocation {
     VdsoLoadedIntoThisProcess,
 }
 
+#[derive(Debug, Clone)]
+pub struct LocalFileLocation {
+    path: PathBuf,
+    redirected_path: Option<PathBuf>,
+    redirect: Option<LocalFileRedirect>,
+}
+
+impl LocalFileLocation {
+    fn new(path: PathBuf, redirect: Option<LocalFileRedirect>) -> Self {
+        let redirected_path = redirect
+            .as_ref()
+            .and_then(|redirect| redirect.resolve(None, &path));
+        Self {
+            path,
+            redirected_path,
+            redirect,
+        }
+    }
+
+    fn referenced(&self, path: PathBuf) -> WholesymFileLocation {
+        let redirected_path = self
+            .redirect
+            .as_ref()
+            .and_then(|redirect| redirect.resolve(Some(self.opened_path()), &path));
+        WholesymFileLocation::LocalFile(Self {
+            path,
+            redirected_path,
+            redirect: self.redirect.clone(),
+        })
+    }
+
+    fn opened_path(&self) -> &Path {
+        self.redirected_path.as_deref().unwrap_or(&self.path)
+    }
+}
+
+impl WholesymFileLocation {
+    pub(crate) fn local(path: PathBuf, redirect: Option<LocalFileRedirect>) -> Self {
+        Self::LocalFile(LocalFileLocation::new(path, redirect))
+    }
+}
+
 impl FileLocation for WholesymFileLocation {
     fn location_for_dyld_subcache(&self, suffix: &str) -> Option<Self> {
         // Dyld shared caches are only loaded from local files.
         match self {
-            Self::LocalFile(cache_path) => {
-                let mut filename = cache_path.file_name().unwrap().to_owned();
+            Self::LocalFile(cache) => {
+                let mut filename = cache.path.file_name().unwrap().to_owned();
                 filename.push(suffix);
-                Some(Self::LocalFile(cache_path.with_file_name(filename)))
+                Some(cache.referenced(cache.path.with_file_name(filename)))
             }
             _ => None,
         }
@@ -98,7 +140,7 @@ impl FileLocation for WholesymFileLocation {
         // External object files are referred to by absolute file path, so we only
         // load them if those paths were found in a local file.
         match self {
-            Self::LocalFile(_) => Some(Self::LocalFile(object_file.into())),
+            Self::LocalFile(file) => Some(file.referenced(object_file.into())),
             _ => None,
         }
     }
@@ -106,14 +148,14 @@ impl FileLocation for WholesymFileLocation {
     fn location_for_pdb_from_binary(&self, pdb_path_in_binary: &str) -> Option<Self> {
         // We only respect absolute paths to PDB files if those paths were found in a local binary.
         match self {
-            Self::LocalFile(_) => Some(Self::LocalFile(pdb_path_in_binary.into())),
+            Self::LocalFile(file) => Some(file.referenced(pdb_path_in_binary.into())),
             _ => None,
         }
     }
 
     fn location_for_source_file(&self, source_file_path: &str) -> Option<Self> {
         match self {
-            Self::LocalFile(debug_file_path) => {
+            Self::LocalFile(debug_file) => {
                 if source_file_path.starts_with("https://")
                     || source_file_path.starts_with("http://")
                 {
@@ -129,12 +171,13 @@ impl FileLocation for WholesymFileLocation {
                 }
                 let source_file_path = Path::new(source_file_path);
                 if source_file_path.is_absolute() {
-                    Some(Self::LocalFile(source_file_path.to_owned()))
+                    Some(debug_file.referenced(source_file_path.to_owned()))
                 } else {
                     // Resolve relative paths with respect to the location of the debug file.
-                    debug_file_path
+                    debug_file
+                        .path
                         .parent()
-                        .map(|base_path| Self::LocalFile(base_path.join(source_file_path)))
+                        .map(|base_path| debug_file.referenced(base_path.join(source_file_path)))
                 }
             }
             Self::DebuginfodDebugFile(_build_id) | Self::DebuginfodExecutable(_build_id) => {
@@ -162,20 +205,21 @@ impl FileLocation for WholesymFileLocation {
         // Dwo files are referred to by absolute file path, so we only
         // load them if those paths were found in a local file.
         match self {
-            Self::LocalFile(debug_file_path) => {
+            Self::LocalFile(debug_file) => {
                 if path.starts_with('/') {
-                    return Some(Self::LocalFile(path.into()));
+                    return Some(debug_file.referenced(path.into()));
                 }
                 // Resolve relative paths with respect to comp_dir.
                 if comp_dir.starts_with('/') {
                     let comp_dir = comp_dir.trim_end_matches('/');
                     let dwo_path = format!("{comp_dir}/{path}");
-                    return Some(Self::LocalFile(Path::new(&dwo_path).into()));
+                    return Some(debug_file.referenced(Path::new(&dwo_path).into()));
                 }
                 // Resolve relative paths with respect to the location of the debug file.
-                debug_file_path
+                debug_file
+                    .path
                     .parent()
-                    .map(|base_path| Self::LocalFile(base_path.join(comp_dir).join(path)))
+                    .map(|base_path| debug_file.referenced(base_path.join(comp_dir).join(path)))
             }
             _ => None,
         }
@@ -191,10 +235,10 @@ impl FileLocation for WholesymFileLocation {
         // (the "skeleton units"); a DWP file by itself cannot be used to
         // look up symbols if the binary has been stripped of debug info.
         match self {
-            Self::LocalFile(binary_path) => {
-                let mut dwp_path = binary_path.as_os_str().to_os_string();
+            Self::LocalFile(binary) => {
+                let mut dwp_path = binary.path.as_os_str().to_os_string();
                 dwp_path.push(".dwp");
-                Some(Self::LocalFile(dwp_path.into()))
+                Some(binary.referenced(dwp_path.into()))
             }
             _ => None,
         }
@@ -222,8 +266,8 @@ impl LocalFileFetcher {
         location: WholesymFileLocation,
     ) -> FileLoadResult<WholesymFileContents> {
         match location {
-            WholesymFileLocation::LocalFile(path) => {
-                let file = File::open(path)?;
+            WholesymFileLocation::LocalFile(file_location) => {
+                let file = File::open(file_location.opened_path())?;
                 Ok(WholesymFileContents::Mmap(unsafe {
                     memmap2::MmapOptions::new().map(&file)?
                 }))
@@ -238,7 +282,7 @@ impl LocalFileFetcher {
         &self,
         arch: Option<&str>,
     ) -> FileLoadResult<Vec<WholesymFileLocation>> {
-        Ok(get_dyld_shared_cache_paths(arch))
+        Ok(get_dyld_shared_cache_paths(arch, None))
     }
 }
 
@@ -310,6 +354,10 @@ impl FileResolver {
         }
     }
 
+    fn local_file(&self, path: PathBuf) -> WholesymFileLocation {
+        WholesymFileLocation::local(path, self.config.local_file_redirect.clone())
+    }
+
     pub fn set_observer(&self, observer: Option<Arc<dyn SymbolManagerObserver>>) {
         self.observer.set_observer(observer);
     }
@@ -367,8 +415,8 @@ impl FileResolver {
         location: WholesymFileLocation,
     ) -> FileLoadResult<WholesymFileContents> {
         let file_path = match location {
-            WholesymFileLocation::LocalFile(path) => {
-                let path = self.config.redirect_paths.get(&path).unwrap_or(&path);
+            WholesymFileLocation::LocalFile(file_location) => {
+                let path = file_location.opened_path();
                 if !self.check_file_exists(path).await {
                     return Err(format!("File not found: {path:?}").into());
                 }
@@ -497,10 +545,10 @@ impl FileResolver {
                 {
                     got_dsym = true;
                     paths.push(CandidatePathInfo::SingleFile(
-                        WholesymFileLocation::LocalFile(dsym_path.clone()),
+                        self.local_file(dsym_path.clone()),
                     ));
                     paths.push(CandidatePathInfo::SingleFile(
-                        WholesymFileLocation::LocalFile(
+                        self.local_file(
                             dsym_path
                                 .join("Contents")
                                 .join("Resources")
@@ -515,14 +563,14 @@ impl FileResolver {
             if debug_path.ends_with(".so") {
                 let so_dbg_path = format!("{debug_path}.dbg");
                 paths.push(CandidatePathInfo::SingleFile(
-                    WholesymFileLocation::LocalFile(PathBuf::from(so_dbg_path)),
+                    self.local_file(PathBuf::from(so_dbg_path)),
                 ));
             }
 
             if debug_path.ends_with(".pdb") {
                 // Get symbols from the pdb file.
                 paths.push(CandidatePathInfo::SingleFile(
-                    WholesymFileLocation::LocalFile(debug_path.into()),
+                    self.local_file(debug_path.into()),
                 ));
             }
         }
@@ -533,9 +581,7 @@ impl FileResolver {
                 let binary_path = Path::new(path);
                 if let Some(parent) = binary_path.parent() {
                     let debug_path = parent.join(debug_name);
-                    paths.push(CandidatePathInfo::SingleFile(
-                        WholesymFileLocation::LocalFile(debug_path),
-                    ));
+                    paths.push(CandidatePathInfo::SingleFile(self.local_file(debug_path)));
                 }
             }
         }
@@ -548,11 +594,11 @@ impl FileResolver {
                     crate::moria_mac::locate_dsym_using_spotlight(debug_id.uuid())
                 {
                     paths.push(CandidatePathInfo::SingleFile(
-                        WholesymFileLocation::LocalFile(dsym_path.clone()),
+                        self.local_file(dsym_path.clone()),
                     ));
                     if let Some(dsym_file_name) = dsym_path.file_name().and_then(|s| s.to_str()) {
                         paths.push(CandidatePathInfo::SingleFile(
-                            WholesymFileLocation::LocalFile(
+                            self.local_file(
                                 dsym_path
                                     .join("Contents")
                                     .join("Resources")
@@ -573,7 +619,7 @@ impl FileResolver {
                 let (two_chars, rest) = build_id.split_at(2);
                 let path = format!("/usr/lib/debug/.build-id/{two_chars}/{rest}.debug");
                 paths.push(CandidatePathInfo::SingleFile(
-                    WholesymFileLocation::LocalFile(PathBuf::from(path)),
+                    self.local_file(PathBuf::from(path)),
                 ));
             }
         }
@@ -624,9 +670,7 @@ impl FileResolver {
         if let Some(debug_name) = &info.debug_name {
             for symbol_dir in &self.config.extra_symbol_directories {
                 let p = symbol_dir.join(debug_name);
-                paths.push(CandidatePathInfo::SingleFile(
-                    WholesymFileLocation::LocalFile(p),
-                ));
+                paths.push(CandidatePathInfo::SingleFile(self.local_file(p)));
             }
         }
 
@@ -653,22 +697,21 @@ impl FileResolver {
                     format!("{}-{}", ElfBuildId::from_bytes(&build_id_20), binary_name);
                 for dir in &self.config.simpleperf_binary_cache_directories {
                     let p = dir.join(&name_in_cache);
-                    paths.push(CandidatePathInfo::SingleFile(
-                        WholesymFileLocation::LocalFile(p),
-                    ));
+                    paths.push(CandidatePathInfo::SingleFile(self.local_file(p)));
                 }
             }
         }
 
         if let Some(path) = &info.path {
             // Fall back to getting symbols from the binary itself.
-            paths.push(CandidatePathInfo::SingleFile(
-                WholesymFileLocation::LocalFile(path.into()),
-            ));
+            paths.push(CandidatePathInfo::SingleFile(self.local_file(path.into())));
 
             // For macOS system libraries, also consult the dyld shared cache.
             if path.starts_with("/usr/") || path.starts_with("/System/") {
-                for dyld_cache_path in get_dyld_shared_cache_paths(info.arch.as_deref()) {
+                for dyld_cache_path in get_dyld_shared_cache_paths(
+                    info.arch.as_deref(),
+                    self.config.local_file_redirect.clone(),
+                ) {
                     paths.push(CandidatePathInfo::InDyldCache {
                         dyld_cache_path,
                         dylib_path: path.clone(),
@@ -681,9 +724,7 @@ impl FileResolver {
         if let Some(name) = &info.name {
             for symbol_dir in &self.config.extra_symbol_directories {
                 let p = symbol_dir.join(name);
-                paths.push(CandidatePathInfo::SingleFile(
-                    WholesymFileLocation::LocalFile(p),
-                ));
+                paths.push(CandidatePathInfo::SingleFile(self.local_file(p)));
             }
         }
 
@@ -701,11 +742,11 @@ impl FileResolver {
         original_file_location: &WholesymFileLocation,
         debug_link_name: &str,
     ) -> Vec<WholesymFileLocation> {
-        let WholesymFileLocation::LocalFile(path) = original_file_location else {
+        let WholesymFileLocation::LocalFile(file) = original_file_location else {
             // Only local files have a .gnu_debuglink.
             return Vec::new();
         };
-        let Some(parent) = path.parent() else {
+        let Some(parent) = file.path.parent() else {
             return Vec::new();
         };
         let Ok(absolute_original_file_parent) = fs::canonicalize(parent) else {
@@ -714,19 +755,21 @@ impl FileResolver {
 
         // https://www-zeuthen.desy.de/unix/unixguide/infohtml/gdb/Separate-Debug-Files.html
         let mut candidates = vec![
-            WholesymFileLocation::LocalFile(absolute_original_file_parent.join(debug_link_name)),
-            WholesymFileLocation::LocalFile(
+            file.referenced(absolute_original_file_parent.join(debug_link_name)),
+            file.referenced(
                 absolute_original_file_parent
                     .join(".debug")
                     .join(debug_link_name),
             ),
         ];
         if let Ok(relative_bin_path) = absolute_original_file_parent.strip_prefix("/") {
-            candidates.push(WholesymFileLocation::LocalFile(
-                Path::new("/usr/lib/debug")
-                    .join(relative_bin_path)
-                    .join(debug_link_name),
-            ));
+            candidates.push(
+                file.referenced(
+                    Path::new("/usr/lib/debug")
+                        .join(relative_bin_path)
+                        .join(debug_link_name),
+                ),
+            );
         }
         candidates
     }
@@ -743,18 +786,14 @@ impl FileResolver {
 
         // Begin with the binary itself.
         if let Some(path) = &info.path {
-            paths.push(CandidatePathInfo::SingleFile(
-                WholesymFileLocation::LocalFile(path.into()),
-            ));
+            paths.push(CandidatePathInfo::SingleFile(self.local_file(path.into())));
         }
 
         // Also look for the binary in the extra symbol directories.
         if let Some(name) = &info.name {
             for symbol_dir in &self.config.extra_symbol_directories {
                 let p = symbol_dir.join(name);
-                paths.push(CandidatePathInfo::SingleFile(
-                    WholesymFileLocation::LocalFile(p),
-                ));
+                paths.push(CandidatePathInfo::SingleFile(self.local_file(p)));
             }
         }
 
@@ -767,16 +806,17 @@ impl FileResolver {
             let name_in_cache = format!("{}-{}", ElfBuildId::from_bytes(&build_id_20), binary_name);
             for dir in &self.config.simpleperf_binary_cache_directories {
                 let p = dir.join(&name_in_cache);
-                paths.push(CandidatePathInfo::SingleFile(
-                    WholesymFileLocation::LocalFile(p),
-                ));
+                paths.push(CandidatePathInfo::SingleFile(self.local_file(p)));
             }
         }
 
         if let Some(path) = &info.path {
             // For macOS system libraries, also consult the dyld shared cache.
             if path.starts_with("/usr/") || path.starts_with("/System/") {
-                for dyld_cache_path in get_dyld_shared_cache_paths(info.arch.as_deref()) {
+                for dyld_cache_path in get_dyld_shared_cache_paths(
+                    info.arch.as_deref(),
+                    self.config.local_file_redirect.clone(),
+                ) {
                     paths.push(CandidatePathInfo::InDyldCache {
                         dyld_cache_path,
                         dylib_path: path.clone(),
@@ -824,14 +864,12 @@ impl FileResolver {
     ) -> Vec<WholesymFileLocation> {
         let mut paths = Vec::new();
 
-        if let WholesymFileLocation::LocalFile(original_file_path) = original_file_path {
+        if let WholesymFileLocation::LocalFile(file) = original_file_path {
             if sup_file_path.starts_with('/') {
-                paths.push(WholesymFileLocation::LocalFile(PathBuf::from(
-                    sup_file_path,
-                )));
-            } else if let Some(parent_dir) = original_file_path.parent() {
+                paths.push(file.referenced(PathBuf::from(sup_file_path)));
+            } else if let Some(parent_dir) = file.path.parent() {
                 let sup_file_path = parent_dir.join(Path::new(sup_file_path));
-                paths.push(WholesymFileLocation::LocalFile(sup_file_path));
+                paths.push(file.referenced(sup_file_path));
             }
         } else {
             // If the original debug file was non-local, don't check local files for
@@ -844,7 +882,7 @@ impl FileResolver {
         if build_id.len() > 2 {
             let (two_chars, rest) = build_id.split_at(2);
             let path = format!("/usr/lib/debug/.build-id/{two_chars}/{rest}.debug");
-            paths.push(WholesymFileLocation::LocalFile(PathBuf::from(path)));
+            paths.push(self.local_file(PathBuf::from(path)));
 
             if self.debuginfod_downloader.is_some() {
                 paths.push(WholesymFileLocation::DebuginfodDebugFile(
@@ -862,7 +900,7 @@ impl FileResolver {
     ) -> Option<(WholesymFileLocation, Arc<dyn SymbolMapTrait + Send + Sync>)> {
         let precog_symbol_data = self.precog_symbol_data.lock().unwrap();
         let symbol_map = precog_symbol_data.get(&info.debug_id?)?;
-        let location = WholesymFileLocation::LocalFile(
+        let location = self.local_file(
             info.debug_path
                 .clone()
                 .unwrap_or_else(|| "UNKNOWN".to_string())
@@ -878,13 +916,19 @@ impl FileResolver {
 /// For example, the architecture might have been derived from the mach-O
 /// header of an object that was found in memory (e.g. the dyld images list
 /// of a profiled process).
-fn get_dyld_shared_cache_paths(arch: Option<&str>) -> Vec<WholesymFileLocation> {
+fn get_dyld_shared_cache_paths(
+    arch: Option<&str>,
+    redirect: Option<LocalFileRedirect>,
+) -> Vec<WholesymFileLocation> {
     let mut vec = Vec::new();
 
     let mut add_entries_in_dir = |dir: &str| {
         let mut add_entry_for_arch = |arch: &str| {
             let path = format!("{dir}/dyld_shared_cache_{arch}");
-            vec.push(WholesymFileLocation::LocalFile(PathBuf::from(path)));
+            vec.push(WholesymFileLocation::local(
+                PathBuf::from(path),
+                redirect.clone(),
+            ));
         };
         match arch {
             None => {

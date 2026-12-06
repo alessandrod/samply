@@ -241,7 +241,7 @@ impl SymbolManager {
             .and_then(|name| Some(name.to_str()?.to_owned()));
         let path_str = path.to_str().map(ToOwned::to_owned);
         let mut sm = LoadBinary::<WholesymFileTypes>::new(
-            WholesymFileLocation::LocalFile(path.to_owned()),
+            WholesymFileLocation::local(path.to_owned(), None),
             name,
             path_str,
             disambiguator.clone(),

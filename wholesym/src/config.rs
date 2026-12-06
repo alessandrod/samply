@@ -1,15 +1,33 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use symsrv::{parse_nt_symbol_path, NtSymbolPathEntry};
+
+type LocalFileRedirectFn = dyn Fn(Option<&Path>, &Path) -> Option<PathBuf> + Send + Sync;
+
+#[derive(Clone)]
+pub(crate) struct LocalFileRedirect(Arc<LocalFileRedirectFn>);
+
+impl LocalFileRedirect {
+    pub(crate) fn resolve(&self, referring_file: Option<&Path>, path: &Path) -> Option<PathBuf> {
+        (self.0)(referring_file, path)
+    }
+}
+
+impl fmt::Debug for LocalFileRedirect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LocalFileRedirect")
+    }
+}
 
 /// The configuration of a [`SymbolManager`](crate::SymbolManager).
 ///
 /// Allows specifying various sources of symbol files.
 #[derive(Debug, Clone, Default)]
 pub struct SymbolManagerConfig {
-    pub(crate) redirect_paths: HashMap<PathBuf, PathBuf>,
+    pub(crate) local_file_redirect: Option<LocalFileRedirect>,
     pub(crate) respect_nt_symbol_path: bool,
     pub(crate) default_nt_symbol_path: Option<String>,
     pub(crate) breakpad_directories_readonly: Vec<PathBuf>,
@@ -37,12 +55,32 @@ impl SymbolManagerConfig {
     /// This can be used to test debug files which refer to other files on the file system with
     /// absolute paths, by redirecting those absolute paths to a path in the test fixtures directory.
     pub fn redirect_path_for_testing(
-        mut self,
+        self,
         redirect_path: impl Into<PathBuf>,
         dest_path: impl Into<PathBuf>,
     ) -> Self {
-        self.redirect_paths
-            .insert(redirect_path.into(), dest_path.into());
+        let redirect_path = redirect_path.into();
+        let dest_path = dest_path.into();
+        self.redirect_local_file_paths(move |_, path| {
+            (path == redirect_path).then(|| dest_path.clone())
+        })
+    }
+
+    /// Redirect local file paths before opening them.
+    ///
+    /// `referring_file` is the path opened for the local file containing a reference,
+    /// or `None` for a direct search candidate. Return `None` to use `path` unchanged.
+    /// If called more than once, the most recently added redirect takes precedence.
+    pub fn redirect_local_file_paths(
+        mut self,
+        redirect: impl Fn(Option<&Path>, &Path) -> Option<PathBuf> + Send + Sync + 'static,
+    ) -> Self {
+        let previous = self.local_file_redirect.take();
+        self.local_file_redirect =
+            Some(LocalFileRedirect(Arc::new(move |referring_file, path| {
+                redirect(referring_file, path)
+                    .or_else(|| previous.as_ref()?.resolve(referring_file, path))
+            })));
         self
     }
 

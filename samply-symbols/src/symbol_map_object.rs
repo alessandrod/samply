@@ -654,9 +654,9 @@ where
         external: &ExternalFileAddressRef,
         mut request: ExternalLookupRequest<FC>,
     ) -> Option<FramesLookupResult> {
-        let mut string_interner = self.string_interner.lock().unwrap();
         match &external.file_ref {
             ExternalFileRef::MachoExternalObject { file_path } => {
+                let mut string_interner = self.string_interner.lock().unwrap();
                 // We have no svma here, but the debug map already told us the (mangled)
                 // name of the symbol containing the address - that's how we find the
                 // address inside the .o file in the first place.
@@ -746,6 +746,7 @@ where
                             continue;
                         }
                         LookupResult::Output(Ok(frame_iter)) => {
+                            let mut string_interner = self.string_interner.lock().unwrap();
                             let outer_frame_name = self.demangled_symbol_name_for_svma(*svma);
                             convert_frames(frame_iter, &mut string_interner).map(|mut frames| {
                                 if let Some(name) = &outer_frame_name {
